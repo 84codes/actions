@@ -33,7 +33,7 @@ on:
         type: string
     outputs:
       deployed:
-        description: "'true' when this run released to Heroku, for gating a Sentry release"
+        description: "'true' when this run released the app, for gating a Sentry release"
         value: ${{ jobs.deploy.outputs.deployed }}
     secrets:
       heroku-key:
