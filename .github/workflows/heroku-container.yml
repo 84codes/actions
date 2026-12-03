@@ -14,7 +14,7 @@ on:
         required: false
         type: string
       ref:
-        description: "The commit to build and deploy (default: the tip of branch when the job starts)"
+        description: "A full commit SHA to deploy. Skips the deploy when it is no longer the tip of branch"
         default: ""
         required: false
         type: string
@@ -52,7 +52,27 @@ jobs:
       contents: write
       deployments: write
     steps:
+      # Inside the concurrency group, so a run for an older commit can't deploy over a newer one.
+      - name: Check that ref is still the branch tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ inputs.ref }}
+          BRANCH: ${{ inputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          deploy=true
+          if [[ -n "$REF" ]]; then
+            tip=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
+            if [[ "$tip" != "$REF" ]]; then
+              deploy=false
+              echo "::notice::Skipped: $REF is no longer the tip of $BRANCH ($tip). Its own run deploys it."
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
       - name: Create deployment in GitHub
+        if: steps.tip.outputs.deploy == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF: ${{ inputs.ref || inputs.branch }}
@@ -73,12 +93,14 @@ jobs:
           echo "DEPLOYMENT_ID=$deploymentId" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.tip.outputs.deploy == 'true'
         with:
           ref: ${{ inputs.ref || inputs.branch }}
           fetch-depth: 5
           persist-credentials: false
 
       - name: Log in to Heroku Container Registry
+        if: steps.tip.outputs.deploy == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: registry.heroku.com
@@ -86,8 +108,10 @@ jobs:
           password: ${{ secrets.heroku-key }}
 
       - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        if: steps.tip.outputs.deploy == 'true'
 
       - name: Build and push per target
+        if: steps.tip.outputs.deploy == 'true'
         env:
           APP: ${{ inputs.heroku-app || github.event.repository.name }}
           TARGETS: ${{ inputs.targets }}
@@ -125,9 +149,11 @@ jobs:
           done
 
       - name: Install Heroku CLI
+        if: steps.tip.outputs.deploy == 'true'
         run: curl -fsSL https://cli-assets.heroku.com/install.sh | sh
 
       - name: Release
+        if: steps.tip.outputs.deploy == 'true'
         env:
           HEROKU_API_KEY: ${{ secrets.heroku-key }}
           APP: ${{ inputs.heroku-app || github.event.repository.name }}
@@ -135,7 +161,7 @@ jobs:
         run: heroku container:release $TARGETS -a "$APP"
 
       - name: Create GitHub Release
-        if: inputs['create-release']
+        if: steps.tip.outputs.deploy == 'true' && inputs['create-release']
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
