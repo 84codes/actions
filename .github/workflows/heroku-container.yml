@@ -14,7 +14,7 @@ on:
         required: false
         type: string
       ref:
-        description: "A full commit SHA to deploy. Skipped when it is not the tip of branch"
+        description: "Full commit SHA to deploy. No deploy if it is not the tip of the branch input"
         default: ""
         required: false
         type: string
