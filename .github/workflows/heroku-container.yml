@@ -14,7 +14,7 @@ on:
         required: false
         type: string
       ref:
-        description: "A full commit SHA to deploy. Skips the deploy when it is no longer the tip of branch"
+        description: "A full commit SHA to deploy. Skipped when it is not the tip of branch"
         default: ""
         required: false
         type: string
@@ -31,6 +31,10 @@ on:
         description: "Docker build args (newline-separated KEY=VALUE pairs, for non-secret values like version overrides)"
         required: false
         type: string
+    outputs:
+      deployed:
+        description: "'true' when this run released to Heroku, for gating a Sentry release"
+        value: ${{ jobs.deploy.outputs.deployed }}
     secrets:
       heroku-key:
         description: "Heroku API key (OAuth token)"
@@ -40,19 +44,20 @@ on:
         required: false
 
 jobs:
-  deploy:
+  # Outside the concurrency group: a queued run cancels the pending one,
+  # so a run for a commit that is not the tip must never queue.
+  check:
     if: |
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == inputs.branch) ||
       (github.event_name == 'workflow_dispatch' && github.ref_name == inputs.branch)
-    concurrency: ${{ inputs.heroku-app || github.event.repository.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
-      contents: write
-      deployments: write
+      contents: read
+    outputs:
+      deploy: ${{ steps.tip.outputs.deploy }}
     steps:
-      # Inside the concurrency group, so a run for an older commit can't deploy over a newer one.
       - name: Check that ref is still the branch tip
         id: tip
         env:
@@ -66,7 +71,38 @@ jobs:
             tip=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
             if [[ "$tip" != "$REF" ]]; then
               deploy=false
-              echo "::notice::Skipped: $REF is no longer the tip of $BRANCH ($tip). Its own run deploys it."
+              echo "::notice::Skipped: $REF is not the tip of $BRANCH ($tip)."
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.deploy == 'true'
+    concurrency: ${{ inputs.heroku-app || github.event.repository.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      deployed: ${{ steps.tip.outputs.deploy }}
+    permissions:
+      contents: write
+      deployments: write
+    steps:
+      # Again inside the concurrency group: the tip can move while the job waits.
+      - name: Check that ref is still the branch tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ inputs.ref }}
+          BRANCH: ${{ inputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          deploy=true
+          if [[ -n "$REF" ]]; then
+            tip=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
+            if [[ "$tip" != "$REF" ]]; then
+              deploy=false
+              echo "::notice::Skipped: $REF is not the tip of $BRANCH ($tip)."
             fi
           fi
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
