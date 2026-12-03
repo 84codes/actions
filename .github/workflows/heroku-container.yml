@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      deployed: ${{ steps.tip.outputs.deploy }}
+      deployed: ${{ steps.released.outputs.deployed }}
     permissions:
       contents: write
       deployments: write
@@ -195,6 +195,11 @@ jobs:
           APP: ${{ inputs.heroku-app || github.event.repository.name }}
           TARGETS: ${{ inputs.targets }}
         run: heroku container:release $TARGETS -a "$APP"
+
+      - name: Record the release
+        id: released
+        if: steps.tip.outputs.deploy == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         if: steps.tip.outputs.deploy == 'true' && inputs['create-release']
