@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Deploy Docker images to ECS: push each target to the app's ECR repository,
+# register a task definition revision with the image and the app's parameters
+# as secrets, and update the service.
+# Standalone fallback for when GitHub Actions is unavailable.
+#
+# Usage:
+#   bin/ecs-container-deploy <app> <targets...>
+#   AWS_PROFILE=apps bin/ecs-container-deploy logstream web
+#
+# Run from the app's directory. A target is the Dockerfile target, the
+# container and the suffix of the service name (<app>-<target>).
+# A .<name>-version file becomes the build arg <NAME>_VERSION.
+#
+# Environment:
+#   ENVIRONMENT  cluster name (default: prod)
+#   AWS_REGION   (default: us-east-1)
+#
+# Requires: docker or podman, aws CLI, git, jq
+
+if [ $# -lt 2 ]; then
+	echo "Usage: $0 <app> <targets...>" >&2
+	echo "Example: $0 my-app web worker" >&2
+	exit 1
+fi
+
+APP="$1"
+shift
+TARGETS=("$@")
+ENVIRONMENT="${ENVIRONMENT:-prod}"
+export AWS_REGION="${AWS_REGION:-us-east-1}"
+
+engine=$(command -v docker || command -v podman) || {
+	echo "$0: neither docker nor podman found" >&2
+	exit 1
+}
+
+account=$(aws sts get-caller-identity --query Account --output text)
+registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+repo="$registry/cloudamqp/$APP"
+sha=$(git rev-parse --short HEAD)
+# Uncommitted changes must not replace the image CI pushed for this commit
+[ -z "$(git status --porcelain)" ] || sha="$sha-dirty"
+
+echo "Logging in to $registry..."
+aws ecr get-login-password | "$engine" login --username AWS --password-stdin "$registry"
+
+build_arg_flags=()
+for vfile in .*-version; do
+	[ -f "$vfile" ] || continue
+	name="${vfile#.}"
+	name="${name%-version}"
+	build_arg_flags+=(--build-arg "$(echo "$name" | tr '[:lower:]-' '[:upper:]_')_VERSION=$(tr -d '[:space:]' <"$vfile")")
+done
+
+for target in "${TARGETS[@]}"; do
+	echo "Building and pushing target: $target"
+	"$engine" build \
+		--platform linux/amd64 \
+		--target "$target" \
+		--tag "$repo:$sha-$target" \
+		--tag "$repo:$target" \
+		"${build_arg_flags[@]}" \
+		.
+	"$engine" push "$repo:$sha-$target"
+	"$engine" push "$repo:$target"
+done
+
+secrets=$(aws ssm get-parameters-by-path --path "/$APP/" \
+	--query 'Parameters[].{name:Name,valueFrom:ARN}' --output json |
+	jq 'map(.name |= sub(".*/"; ""))')
+
+definition=$(mktemp)
+trap 'rm -f "$definition"' EXIT
+
+for target in "${TARGETS[@]}"; do
+	family="$APP-$target"
+	# With its tags: cost is split per app on the tasks' App tag
+	aws ecs describe-task-definition --task-definition "$family" --include TAGS --output json |
+		jq --arg target "$target" --arg image "$repo:$sha-$target" --argjson secrets "$secrets" '
+			.taskDefinition + {tags}
+			| del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+				.compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+			| (.containerDefinitions[] | select(.name == $target))
+				|= (.image = $image | .secrets = $secrets)' >"$definition"
+
+	revision=$(aws ecs register-task-definition --cli-input-json "file://$definition" \
+		--query taskDefinition.taskDefinitionArn --output text)
+	echo "Registered $revision"
+
+	aws ecs update-service --cluster "$ENVIRONMENT" --service "$family" \
+		--task-definition "$revision" >/dev/null
+	echo "Waiting for $family in $ENVIRONMENT to be stable"
+	aws ecs wait services-stable --cluster "$ENVIRONMENT" --services "$family"
+
+	# A failed deploy rolls back, and the service is then stable on the old revision
+	running=$(aws ecs describe-services --cluster "$ENVIRONMENT" --services "$family" \
+		--query 'services[0].deployments[?status==`PRIMARY`].taskDefinition | [0]' --output text)
+	if [ "$running" != "$revision" ]; then
+		echo "$0: rolled back, $family is on $running" >&2
+		exit 1
+	fi
+done
+
+echo "Done. Deployed $sha to ${TARGETS[*]/#/$APP-}"
