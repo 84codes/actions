@@ -41,6 +41,8 @@ account=$(aws sts get-caller-identity --query Account --output text)
 registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
 repo="$registry/cloudamqp/$APP"
 sha=$(git rev-parse --short HEAD)
+# Uncommitted changes must not replace the image CI pushed for this commit
+[ -z "$(git status --porcelain)" ] || sha="$sha-dirty"
 
 echo "Logging in to $registry..."
 aws ecr get-login-password | "$engine" login --username AWS --password-stdin "$registry"

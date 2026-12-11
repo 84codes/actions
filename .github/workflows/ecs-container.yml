@@ -12,15 +12,6 @@ on:
         description: "ARN of the app's deploy role. The calling job needs the id-token: write permission"
         required: true
         type: string
-      environment:
-        description: "The ECS cluster to deploy to"
-        default: prod
-        required: false
-        type: string
-      aws-region:
-        default: us-east-1
-        required: false
-        type: string
       branch:
         description: "The branch to deploy"
         default: ${{ github.event.repository.default_branch }}
@@ -96,7 +87,7 @@ jobs:
     env:
       APP: ${{ inputs.app || github.event.repository.name }}
       TARGETS: ${{ inputs.targets }}
-      ENVIRONMENT: ${{ inputs.environment }}
+      ENVIRONMENT: prod
     steps:
       # Again inside the concurrency group: the tip can move while the job waits.
       - name: Check that ref is still the branch tip
@@ -127,7 +118,7 @@ jobs:
         if: steps.tip.outputs.deploy == 'true'
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
-          aws-region: ${{ inputs.aws-region }}
+          aws-region: us-east-1
 
       - name: Log in to ECR
         if: steps.tip.outputs.deploy == 'true'
