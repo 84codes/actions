@@ -175,7 +175,12 @@ jobs:
             aws cloudformation describe-stacks --stack-name "$APP" --output text \
               --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]"
           }
+          # Each on a line of its own: a failed read must stop the deploy, not
+          # pass for "no release"
           cluster=$(output Cluster)
+          release=$(output Release)
+          subnets=$(output Subnets)
+          security_group=$(output SecurityGroup)
 
           # set_tag <parameter> <the other one>: the stack's template stays as it is
           set_tag() {
@@ -204,9 +209,9 @@ jobs:
           }
 
           # Release phase: a non-zero exit stops the deploy before the services are touched
-          if [[ "$(output Release)" == true ]]; then
+          if [[ "$release" == true ]]; then
             set_tag ReleaseImageTag ImageTag
-            network="awsvpcConfiguration={subnets=[$(output Subnets)],securityGroups=[$(output SecurityGroup)],assignPublicIp=DISABLED}"
+            network="awsvpcConfiguration={subnets=[$subnets],securityGroups=[$security_group],assignPublicIp=DISABLED}"
             task=$(aws ecs run-task --cluster "$cluster" --task-definition "$APP-release" \
               --launch-type FARGATE --propagate-tags TASK_DEFINITION \
               --network-configuration "$network" --query 'tasks[0].taskArn' --output text)
@@ -215,7 +220,13 @@ jobs:
               exit 1
             fi
             echo "Waiting for release $task"
-            aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+            # Not `aws ecs wait`: it gives up after 10 minutes. The job's timeout ends this.
+            while true; do
+              status=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" \
+                --query 'tasks[0].lastStatus' --output text)
+              [[ "$status" == STOPPED ]] && break
+              sleep 10
+            done
             code=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" \
               --query 'tasks[0].containers[?name==`release`].exitCode | [0]' --output text)
             if [[ "$code" != 0 ]]; then
