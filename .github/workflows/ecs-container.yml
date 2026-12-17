@@ -181,6 +181,13 @@ jobs:
           release=$(output Release)
           subnets=$(output Subnets)
           security_group=$(output SecurityGroup)
+          # A stack without the output must not pass for an app without a release
+          if [[ "$release" != true && "$release" != false ]]; then
+            echo "::error::Stack $APP does not say whether the app has a release"
+            exit 1
+          fi
+          deployed=$(aws cloudformation describe-stacks --stack-name "$APP" --output text \
+            --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue | [0]")
 
           # set_tag <parameter> <the other one>: the stack's template stays as it is
           set_tag() {
@@ -208,8 +215,9 @@ jobs:
             fi
           }
 
-          # Release phase: a non-zero exit stops the deploy before the services are touched
-          if [[ "$release" == true ]]; then
+          # Release phase: a non-zero exit stops the deploy before the services are touched.
+          # Not again for a commit the services already run.
+          if [[ "$release" == true && "$deployed" != "$IMAGE_SHA" ]]; then
             set_tag ReleaseImageTag ImageTag
             network="awsvpcConfiguration={subnets=[$subnets],securityGroups=[$security_group],assignPublicIp=DISABLED}"
             task=$(aws ecs run-task --cluster "$cluster" --task-definition "$APP-release" \
