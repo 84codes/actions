@@ -1,0 +1,232 @@
+name: ECS container deploy
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: "The ECS app name: its ECR repository is cloudamqp/<app>, its CloudFormation stack <app>, its deploy role <app>-deploy"
+        default: ${{ github.event.repository.name }}
+        required: false
+        type: string
+      branch:
+        description: "The branch to deploy"
+        default: ${{ github.event.repository.default_branch }}
+        required: false
+        type: string
+      ref:
+        description: "Full commit SHA to deploy. No deploy if it is not the tip of the branch input"
+        default: ""
+        required: false
+        type: string
+      targets:
+        description: "Space-separated Dockerfile targets to build and push (e.g. 'web worker release'): every image the app's processes and its release run"
+        required: true
+        type: string
+      build-args:
+        description: "Docker build args (newline-separated KEY=VALUE pairs, for non-secret values like version overrides)"
+        required: false
+        type: string
+    outputs:
+      deployed:
+        description: "'true' when this run deployed the app"
+        value: ${{ jobs.deploy.outputs.deployed }}
+    secrets:
+      build-secrets:
+        description: "Docker build secrets (newline-separated KEY=VALUE pairs, mounted via --secret in the Dockerfile)"
+        required: false
+
+jobs:
+  # Outside the concurrency group: a queued run cancels the pending one,
+  # so a run for a commit that is not the tip must never queue.
+  check:
+    if: |
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == inputs.branch &&
+      github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_name == inputs.branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deploy: ${{ steps.tip.outputs.deploy }}
+    steps:
+      - name: Check that ref is still the branch tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ inputs.ref }}
+          BRANCH: ${{ inputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          deploy=true
+          if [[ -n "$REF" ]]; then
+            tip=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
+            if [[ "$tip" != "$REF" ]]; then
+              deploy=false
+              echo "::notice::Skipped: $REF is not the tip of $BRANCH ($tip)."
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.deploy == 'true'
+    concurrency: ecs-${{ inputs.app || github.event.repository.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      deployed: ${{ steps.deployed.outputs.deployed }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      APP: ${{ inputs.app || github.event.repository.name }}
+      TARGETS: ${{ inputs.targets }}
+    steps:
+      # Again inside the concurrency group: the tip can move while the job waits.
+      - name: Check that ref is still the branch tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ inputs.ref }}
+          BRANCH: ${{ inputs.branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          deploy=true
+          if [[ -n "$REF" ]]; then
+            tip=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
+            if [[ "$tip" != "$REF" ]]; then
+              deploy=false
+              echo "::notice::Skipped: $REF is not the tip of $BRANCH ($tip)."
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.tip.outputs.deploy == 'true'
+        with:
+          ref: ${{ inputs.ref || inputs.branch }}
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        if: steps.tip.outputs.deploy == 'true'
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.ECS_ACCOUNT_ID }}:role/${{ env.APP }}-deploy
+          aws-region: us-east-1
+
+      - name: Log in to ECR
+        if: steps.tip.outputs.deploy == 'true'
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          echo "IMAGE_REPO=$registry/cloudamqp/$APP" >> "$GITHUB_ENV"
+          echo "IMAGE_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        if: steps.tip.outputs.deploy == 'true'
+
+      - name: Build and push per target
+        if: steps.tip.outputs.deploy == 'true'
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
+          BUILD_SECRETS: ${{ secrets.build-secrets }}
+        run: |
+          args=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] && args+=(--build-arg "$line")
+          done <<< "$BUILD_ARGS"
+
+          for vfile in .*-version; do
+            [[ -f "$vfile" ]] || continue
+            name="${vfile#.}"; name="${name%-version}"
+            args+=(--build-arg "$(echo "$name" | tr '[:lower:]-' '[:upper:]_')_VERSION=$(tr -d '[:space:]' < "$vfile")")
+          done
+
+          secrets=()
+          while IFS='=' read -r key value; do
+            [[ -z "$key" ]] && continue
+            export "$key=$value"
+            secrets+=(--secret "id=$key,env=$key")
+          done <<< "$BUILD_SECRETS"
+
+          # The stack runs <sha>-<target> once its image tag is set to <sha>
+          for target in $TARGETS; do
+            docker buildx build \
+              --platform linux/amd64 \
+              --target "$target" \
+              --tag "$IMAGE_REPO:$IMAGE_SHA-$target" \
+              --push \
+              --cache-from type=gha \
+              --cache-to type=gha,mode=max \
+              --provenance=false \
+              "${args[@]}" \
+              "${secrets[@]}" \
+              .
+          done
+
+      # The app's stack registers the revisions, rolls the services and rolls
+      # back when they fail. It also says where a release runs, if there is one.
+      - name: Run the release and set the stack's image tag
+        if: steps.tip.outputs.deploy == 'true'
+        run: |
+          output() {
+            aws cloudformation describe-stacks --stack-name "$APP" --output text \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]"
+          }
+          cluster=$(output Cluster)
+
+          # set_tag <parameter> <the other one>: the stack's template stays as it is
+          set_tag() {
+            echo "Setting $1 to $IMAGE_SHA"
+            token="$1-$IMAGE_SHA-$(date +%s)"
+            if result=$(aws cloudformation update-stack --stack-name "$APP" --use-previous-template \
+              --client-request-token "$token" \
+              --parameters "ParameterKey=$1,ParameterValue=$IMAGE_SHA" "ParameterKey=$2,UsePreviousValue=true" 2>&1); then
+              aws cloudformation wait stack-update-complete --stack-name "$APP" && return
+              # The waiter doesn't say why. The token picks out this update's events.
+              failed="StackEvents[?ClientRequestToken=='$token' && contains(ResourceStatus, 'FAILED')]"
+              aws cloudformation describe-stack-events --stack-name "$APP" --output text \
+                --query "$failed.[LogicalResourceId, ResourceStatusReason]"
+              # The stack only says that a service gave up; the service says on what
+              for service in $(aws cloudformation describe-stack-events --stack-name "$APP" --output text \
+                --query "$failed | [?ResourceType=='AWS::ECS::Service'].PhysicalResourceId"); do
+                aws ecs describe-services --cluster "$cluster" --services "$service" --output text \
+                  --query 'services[0].events[:10].[message]'
+              done
+              echo "::error::Rolled back: $APP did not take $1 $IMAGE_SHA"
+              exit 1
+            elif [[ "$result" != *"No updates are to be performed"* ]]; then
+              echo "::error::$result"
+              exit 1
+            fi
+          }
+
+          # Release phase: a non-zero exit stops the deploy before the services are touched
+          if [[ "$(output Release)" == true ]]; then
+            set_tag ReleaseImageTag ImageTag
+            network="awsvpcConfiguration={subnets=[$(output Subnets)],securityGroups=[$(output SecurityGroup)],assignPublicIp=DISABLED}"
+            task=$(aws ecs run-task --cluster "$cluster" --task-definition "$APP-release" \
+              --launch-type FARGATE --propagate-tags TASK_DEFINITION \
+              --network-configuration "$network" --query 'tasks[0].taskArn' --output text)
+            if [[ "$task" != arn:* ]]; then
+              echo "::error::The release task did not start"
+              exit 1
+            fi
+            echo "Waiting for release $task"
+            aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+            code=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" \
+              --query 'tasks[0].containers[?name==`release`].exitCode | [0]' --output text)
+            if [[ "$code" != 0 ]]; then
+              echo "::error::Release exited with $code"
+              exit 1
+            fi
+          fi
+
+          set_tag ImageTag ReleaseImageTag
+
+      - name: Record the deploy
+        id: deployed
+        if: steps.tip.outputs.deploy == 'true'
+        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
