@@ -22,6 +22,11 @@ on:
         description: "Space-separated Dockerfile targets to build and push (e.g. 'web worker release')"
         required: true
         type: string
+      working-directory:
+        description: "Directory of the app in the repository. Its Dockerfile and .*-version files are used"
+        default: "."
+        required: false
+        type: string
       create-release:
         description: "Create a GitHub Release after successful deploy"
         default: true
@@ -148,6 +153,7 @@ jobs:
 
       - name: Build and push per target
         if: steps.tip.outputs.deploy == 'true'
+        working-directory: ${{ inputs.working-directory }}
         env:
           APP: ${{ inputs.heroku-app || github.event.repository.name }}
           TARGETS: ${{ inputs.targets }}
@@ -176,8 +182,8 @@ jobs:
             docker buildx build \
               --target "$target" \
               --output "type=image,name=registry.heroku.com/$APP/$target,push=true,oci-mediatypes=false" \
-              --cache-from type=gha \
-              --cache-to type=gha,mode=max \
+              --cache-from "type=gha,scope=$APP" \
+              --cache-to "type=gha,mode=max,scope=$APP" \
               --provenance=false \
               "${args[@]}" \
               "${secrets[@]}" \
